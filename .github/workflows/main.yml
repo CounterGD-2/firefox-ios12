@@ -20,7 +20,7 @@ concurrency:
 jobs:
   build:
     # GitHub-hosted macOS runner; no local Mac is required.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 360
 
     steps:
