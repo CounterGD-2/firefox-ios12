@@ -1,0 +1,106 @@
+name: Build Reynard for iOS 12
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-ios12.yml"
+      - "browser/**"
+      - "engine/**"
+      - "patches/**"
+      - "tools/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reynard-ios12-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # GitHub-hosted macOS runner; no local Mac is required.
+    runs-on: macos-15
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Select Xcode 26
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26"
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          sw_vers
+
+      - name: Install build tools
+        run: |
+          brew update
+          brew install ldid
+          python3 --version
+          rustc --version || true
+          cargo --version || true
+
+      - name: Install Rust and iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Download Gecko source
+        run: ./tools/development/update-gecko.sh
+
+      - name: Apply iOS 12 Gecko patches
+        run: ./tools/development/apply-patches.sh
+
+      - name: Build iOS device dependencies
+        run: ./tools/development/build-idevice.sh
+
+      - name: Build Gecko engine
+        run: ./tools/development/build-gecko.sh
+
+      - name: Build Reynard app (unsigned)
+        run: |
+          xcodebuild build \
+            -project browser/Reynard.xcodeproj \
+            -scheme Reynard \
+            -configuration Debug \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="-" \
+            -derivedDataPath "$RUNNER_TEMP/ReynardDD"
+
+      - name: Apply jailbreak entitlements with ldid
+        run: |
+          APP="$RUNNER_TEMP/ReynardDD/Build/Products/Debug-iphoneos/Reynard.app"
+          test -d "$APP"
+          test -f "$APP/Reynard"
+          test -f browser/Reynard/Entitlements/Reynard.private.entitlements
+          ldid -Sbrowser/Reynard/Entitlements/Reynard.private.entitlements "$APP/Reynard"
+
+      - name: Package unsigned jailbreak IPA
+        run: |
+          APP="$RUNNER_TEMP/ReynardDD/Build/Products/Debug-iphoneos/Reynard.app"
+          STAGE="$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$STAGE/Payload"
+          ditto "$APP" "$STAGE/Payload/Reynard.app"
+          cd "$STAGE"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/Reynard-iOS12-Jailbroken.ipa" Payload
+          cd "$GITHUB_WORKSPACE"
+          test -s Reynard-iOS12-Jailbroken.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reynard-iOS12-Jailbroken
+          path: Reynard-iOS12-Jailbroken.ipa
+          if-no-files-found: error
+          retention-days: 14
