@@ -1,14 +1,18 @@
-name: Build Reynard for iOS 12
+name: Build Reynard iOS 12
 
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     paths:
       - ".github/workflows/build-ios12.yml"
       - "browser/**"
-      - "engine/**"
-      - "patches/**"
       - "tools/**"
+      - "patches/**"
+      - "engine/**"
+      - "support/**"
+      - ".gitmodules"
 
 permissions:
   contents: read
@@ -19,9 +23,8 @@ concurrency:
 
 jobs:
   build:
-    # GitHub-hosted macOS runner; no local Mac is required.
-    runs-on: macos-15-intel
-    timeout-minutes: 360
+    # Xcode 26 is required by the current iOS 12 port build instructions.
+    runs-on: macos-15
 
     steps:
       - name: Check out repository and submodules
@@ -31,43 +34,86 @@ jobs:
           fetch-depth: 0
 
       - name: Select Xcode 26
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: "26"
-
-      - name: Show toolchain
+        shell: bash
         run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode26.app/Contents/Developer ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode26.app/Contents/Developer" >> "$GITHUB_ENV"
+            sudo xcode-select -s /Applications/Xcode26.app/Contents/Developer
+          else
+            echo "Xcode26.app was not found on this runner."
+            echo "Installed Xcode applications:"
+            ls -1 /Applications | grep -i '^Xcode' || true
+            exit 1
+          fi
           xcodebuild -version
-          xcode-select -p
-          sw_vers
+          xcodebuild -showsdks
 
       - name: Install build tools
+        shell: bash
         run: |
-          brew update
+          set -euo pipefail
+          # Avoid the openssl@1.1 symlink conflict that caused brew install to
+          # exit with status 1 even though ldid itself was installed.
           brew unlink openssl@1.1 || true
           brew install ldid
+          command -v ldid
           ldid -h || true
           python3 --version
 
-      - name: Install Rust and iOS target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-
-      - name: Download Gecko source
-        run: ./tools/development/update-gecko.sh
-
-      - name: Apply iOS 12 Gecko patches
-        run: ./tools/development/apply-patches.sh
-
-      - name: Build iOS device dependencies
-        run: ./tools/development/build-idevice.sh
-
-      - name: Build Gecko engine
-        run: ./tools/development/build-gecko.sh
-
-      - name: Build Reynard app (unsigned)
+      - name: Configure Rust
+        shell: bash
         run: |
+          set -euo pipefail
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          rustc --version
+          cargo --version
+
+      - name: Verify repository layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f tools/development/update-gecko.sh
+          test -f tools/development/apply-patches.sh
+          test -f tools/development/build-idevice.sh
+          test -f tools/development/build-gecko.sh
+          test -f browser/Reynard.xcodeproj/project.pbxproj
+          test -f browser/Reynard/Entitlements/Reynard.private.entitlements
+
+      - name: Download Gecko
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./tools/development/update-gecko.sh
+
+      - name: Apply Gecko patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./tools/development/apply-patches.sh
+
+      - name: Build idevice support
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./tools/development/build-idevice.sh
+
+      - name: Build Gecko
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode26.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          ./tools/development/build-gecko.sh
+
+      - name: Build Reynard app
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode26.app/Contents/Developer
+        run: |
+          set -euo pipefail
           xcodebuild build \
             -project browser/Reynard.xcodeproj \
             -scheme Reynard \
@@ -78,29 +124,34 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             -derivedDataPath "$RUNNER_TEMP/ReynardDD"
 
-      - name: Apply jailbreak entitlements with ldid
+      - name: Sign app binary with ldid
+        shell: bash
         run: |
+          set -euo pipefail
           APP="$RUNNER_TEMP/ReynardDD/Build/Products/Debug-iphoneos/Reynard.app"
+          ENTITLEMENTS="browser/Reynard/Entitlements/Reynard.private.entitlements"
           test -d "$APP"
           test -f "$APP/Reynard"
-          test -f browser/Reynard/Entitlements/Reynard.private.entitlements
-          ldid -Sbrowser/Reynard/Entitlements/Reynard.private.entitlements "$APP/Reynard"
+          test -f "$ENTITLEMENTS"
+          ldid -S"$ENTITLEMENTS" "$APP/Reynard"
+          ldid -e "$APP/Reynard" || true
 
-      - name: Package unsigned jailbreak IPA
+      - name: Package IPA
+        shell: bash
         run: |
+          set -euo pipefail
           APP="$RUNNER_TEMP/ReynardDD/Build/Products/Debug-iphoneos/Reynard.app"
-          STAGE="$RUNNER_TEMP/ipa-stage"
-          mkdir -p "$STAGE/Payload"
-          ditto "$APP" "$STAGE/Payload/Reynard.app"
-          cd "$STAGE"
-          /usr/bin/zip -qry "$GITHUB_WORKSPACE/Reynard-iOS12-Jailbroken.ipa" Payload
-          cd "$GITHUB_WORKSPACE"
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/Reynard.app
+          cd dist
+          /usr/bin/zip -qry Reynard-iOS12-Jailbroken.ipa Payload
           test -s Reynard-iOS12-Jailbroken.ipa
+          unzip -l Reynard-iOS12-Jailbroken.ipa | head -40
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: Reynard-iOS12-Jailbroken
-          path: Reynard-iOS12-Jailbroken.ipa
+          path: dist/Reynard-iOS12-Jailbroken.ipa
           if-no-files-found: error
           retention-days: 14
